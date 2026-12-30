@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Robot36 SSTV エンコーダー</title>
+<style>
+  body { font-family: sans-serif; background: #1a1a1a; color: #f0f0f0; text-align: center; padding: 20px; }
+  canvas { border: 2px solid #444; background: #000; max-width: 100%; margin: 12px 0; }
+  .controls { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  button { padding: 12px 24px; font-size: 16px; border: none; border-radius: 6px; cursor: pointer; background: #2b8a3e; color: #fff; font-weight: bold; }
+  button:disabled { background: #555; cursor: not-allowed; }
+  button.stop { background: #c92a2a; }
+  #status { font-size: 14px; color: #aaa; margin-top: 8px; }
+</style>
+</head>
+<body>
+  <h2>Robot36 SSTV エンコーダー</h2>
+  <p>画像を読み込むと自動で 320×240 に変換して SSTV 音声（約36秒）を鳴らします。</p>
+  <div class="controls">
+    <input type="file" id="imgInput" accept="image/*">
+    <canvas id="preview" width="320" height="240"></canvas>
+    <div>
+      <button id="playBtn" disabled>SSTV送信（再生）</button>
+      <button id="stopBtn" class="stop" disabled>停止</button>
+    </div>
+    <div id="status">画像を選択してください</div>
+  </div>
+
+<script>
+const W = 320, H = 240;
+const SR = 44100; // iOS / PC 両方で安定するサンプルレート
+const canvas = document.getElementById('preview');
+const ctx = canvas.getContext('2d');
+const playBtn = document.getElementById('playBtn');
+const stopBtn = document.getElementById('stopBtn');
+const statusEl = document.getElementById('status');
+
+let audioCtx = null;
+let currentSource = null;
+
+// 画像読み込みと320x240リサイズ
+document.getElementById('imgInput').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const img = new Image();
+  img.onload = () => {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(img, 0, 0, W, H);
+    playBtn.disabled = false;
+    statusEl.textContent = '準備完了！「SSTV送信（再生）」を押してください。';
+  };
+  img.src = URL.createObjectURL(file);
+});
+
+// Robot36 信号生成
+function generateRobot36Buffer(imageData) {
+  const samples = [];
+  let phase = 0;
+
+  function addTone(freq, durationMs) {
+    const numSamples = Math.round((SR * durationMs) / 1000);
+    const inc = (2 * Math.PI * freq) / SR;
+    for (let i = 0; i < numSamples; i++) {
+      samples.push(Math.sin(phase) * 0.5);
+      phase += inc;
+      if (phase > 2 * Math.PI) phase -= 2 * Math.PI;
+    }
+  }
+
+  function addScanline(vals, durationMs) {
+    const numSamples = Math.round((SR * durationMs) / 1000);
+    for (let i = 0; i < numSamples; i++) {
+      const idx = Math.min(vals.length - 1, Math.floor((i / numSamples) * vals.length));
+      const freq = 1500 + (vals[idx] / 255) * 800; // 1500Hz(黒) 〜 2300Hz(白)
+      samples.push(Math.sin(phase) * 0.5);
+      phase += (2 * Math.PI * freq) / SR;
+      if (phase > 2 * Math.PI) phase -= 2 * Math.PI;
+    }
+  }
+
+  // RGB -> YCbCr (Robot36用)
+  const data = imageData.data;
+  const Y = Array.from({length: H}, () => new Float32Array(W));
+  const Cr = Array.from({length: H}, () => new Float32Array(W));
+  const Cb = Array.from({length: H}, () => new Float32Array(W));
+
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      const r = data[i], g = data[i+1], b = data[i+2];
+      Y[y][x]  = Math.max(0, Math.min(255, 16 + (0.257*r + 0.504*g + 0.098*b)));
+      Cr[y][x] = Math.max(0, Math.min(255, 128 + (0.439*r - 0.368*g - 0.071*b)));
+      Cb[y][x] = Math.max(0, Math.min(255, 128 + (-0.148*r - 0.291*g + 0.439*b)));
+    }
+  }
+
+  // 1. キャリブレーションヘッダ + VISコード (Robot36 = 0x08)
+  addTone(1900, 300);
+  addTone(1200, 10);
+  addTone(1900, 300);
+  addTone(1200, 30); // Start bit
+  const visBits = [0, 0, 0, 1, 0, 0, 0, 1]; // LSB first (8 = 0001000, parity even = 1)
+  for (const bit of visBits) {
+    addTone(bit ? 1100 : 1300, 30);
+  }
+  addTone(1200, 30); // Stop bit
+
+  // 2. 画像データ (2行1組でY + Cr(偶数行) / Cb(奇数行))
+  for (let y = 0; y < H; y++) {
+    const isEven = (y % 2 === 0);
+    // 水平同期 (9ms @ 1200Hz) + ポーチ (3ms @ 1500Hz)
+    addTone(1200, 9.0);
+    addTone(1500, 3.0);
+    // Y (輝度: 88ms)
+    addScanline(Y[y], 88.0);
+    // セパレータ (4.5ms: 偶数行1500Hz / 奇数行2300Hz) + ポーチ (1.5ms @ 1900Hz)
+    addTone(isEven ? 1500 : 2300, 4.5);
+    addTone(1900, 1.5);
+    // 色差 (44ms: 偶数行はCrを2行平均、奇数行はCbを2行平均)
+    const chroma = new Float32Array(W);
+    for (let x = 0; x < W; x++) {
+      const nextY = Math.min(H - 1, y + 1);
+      if (isEven) chroma[x] = (Cr[y][x] + Cr[nextY][x]) * 0.5;
+      else        chroma[x] = (Cb[y - 1][x] + Cb[y][x]) * 0.5;
+    }
+    addScanline(chroma, 44.0);
+  }
+
+  return Float32Array.from(samples);
+}
+
+playBtn.addEventListener('click', () => {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+
+  statusEl.textContent = '音声を生成中...';
+  setTimeout(() => {
+    const imgData = ctx.getImageData(0, 0, W, H);
+    const floatSamples = generateRobot36Buffer(imgData);
+    const buffer = audioCtx.createBuffer(1, floatSamples.length, SR);
+    buffer.copyToChannel(floatSamples, 0);
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(audioCtx.destination);
+    src.onended = () => {
+      playBtn.disabled = false;
+      stopBtn.disabled = true;
+      statusEl.textContent = '送信完了！';
+    };
+    currentSource = src;
+    src.start();
+    playBtn.disabled = true;
+    stopBtn.disabled = false;
+    statusEl.textContent = '送信中...（約36秒・笑うと線が入ります）';
+  }, 50);
+});
+
+stopBtn.addEventListener('click', () => {
+  if (currentSource) {
+    currentSource.stop();
+    currentSource = null;
+  }
+  playBtn.disabled = false;
+  stopBtn.disabled = true;
+  statusEl.textContent = '停止しました';
+});
+</script>
+</body>
+</html>
